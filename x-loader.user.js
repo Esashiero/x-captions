@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.10
+// @version      2.16
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -38,7 +38,38 @@
         _videoUrls.set(tweetId, url);
     }
 
+    // Caption timing polish: the API returns one segment per utterance, so a
+    // short pause between two lines leaves the screen blank and a 0.3 s segment
+    // flashes. Merge repeated lines, hold each line across tiny pauses and keep
+    // every line on screen for at least a second.
+    function normalizeCaps(caps) {
+        if (!caps || !caps.length) return caps;
+        var MAX_GAP = 1.2, MIN_SHOW = 1.0;
+        var out = [];
+        for (var i = 0; i < caps.length; i++) {
+            var c = {start: caps[i].start, end: caps[i].end, text: caps[i].text};
+            if (caps[i].speaker) c.speaker = caps[i].speaker;
+            var prev = out[out.length - 1];
+            // Same line said twice in a row ("What did you think?" ×3) → one cue.
+            if (prev && prev.text === c.text && prev.speaker === c.speaker &&
+                c.start - prev.end < 0.5) {
+                prev.end = Math.max(prev.end, c.end);
+                continue;
+            }
+            if (prev && c.start > prev.end && c.start - prev.end <= MAX_GAP) prev.end = c.start;
+            if (c.end - c.start < MIN_SHOW) {
+                var next = caps[i + 1];
+                var limit = next ? next.start : c.start + MIN_SHOW;
+                c.end = Math.min(limit, c.start + MIN_SHOW);
+                if (c.end <= c.start) c.end = c.start + 0.3;
+            }
+            out.push(c);
+        }
+        return out;
+    }
+
     function cacheVideoCaps(tweetId, caps) {
+        caps = normalizeCaps(caps);
         if (_videoCaps.size >= 50) {
             var oldestKey = _videoCaps.keys().next().value;
             _videoCaps.delete(oldestKey);
@@ -380,6 +411,57 @@
         return {hasNative:true, inTargetLang: (tl === target || s.lang === 'original' || isSkipped), trackLang: tl, skipped: isSkipped};
     }
 
+    // X draws its own captions from text tracks ("clone" is the rendered one)
+    // and re-enables them whenever its CC button is pressed. Chrome does not
+    // fire `change` for programmatic mode writes, so a listener loses that
+    // race. Instead the track's `mode` is shadowed with an own accessor that
+    // always reads "hidden" and swallows writes: X's button can be pressed all
+    // it likes, our captions replace X's rather than stacking with them.
+    var TRACK_MODE_DESC = (function() {
+        try { return Object.getOwnPropertyDescriptor(TextTrack.prototype, 'mode'); }
+        catch(e) { return null; }
+    })();
+    function lockNativeTrack(t) {
+        if (!t || t._xcsLocked) return;
+        var d = TRACK_MODE_DESC;
+        if (!d || !d.get || !d.set) { if (t.mode !== 'hidden') t.mode = 'hidden'; return; }
+        try {
+            t._xcsRealMode = d.get.call(t);
+            Object.defineProperty(t, 'mode', {
+                configurable: true, enumerable: false,
+                get: function() { return 'hidden'; },
+                set: function() { /* X's caption toggles are ignored while ours show */ }
+            });
+            t._xcsLocked = true;
+            d.set.call(t, 'hidden');
+        } catch(e) { t._xcsRealMode = null; }
+    }
+    function unlockNativeTrack(t) {
+        if (!t || !t._xcsLocked) return;
+        var d = TRACK_MODE_DESC;
+        try {
+            delete t.mode;
+            if (t._xcsRealMode && d && d.set) d.set.call(t, t._xcsRealMode);
+        } catch(e) {}
+        delete t._xcsLocked; delete t._xcsRealMode;
+    }
+    function hideNativeTracks(vid) {
+        if (!vid || !vid.textTracks) return;
+        var tt = vid.textTracks;
+        // X may add a track after we locked the list; lock new ones too.
+        if (!tt._xcsAddTrack) {
+            tt._xcsAddTrack = function(ev) { lockNativeTrack(ev && ev.track); };
+            tt.addEventListener('addtrack', tt._xcsAddTrack);
+        }
+        for (var i = 0; i < tt.length; i++) lockNativeTrack(tt[i]);
+    }
+    function restoreNativeTracks(vid) {
+        if (!vid || !vid.textTracks) return;
+        var tt = vid.textTracks;
+        if (tt._xcsAddTrack) { tt.removeEventListener('addtrack', tt._xcsAddTrack); delete tt._xcsAddTrack; }
+        for (var i = 0; i < tt.length; i++) unlockNativeTrack(tt[i]);
+    }
+
     function mediaKey(pl) {
         if (!pl) return null;
         var vid = pl.querySelector('video');
@@ -542,7 +624,7 @@
                 }
                 // Always usable — we have captions with at least original text
                 return done({caps: rawCaps.map(function(c,i){
-                    return {start:c.start, end:c.end, text:fixed[i]}; }), ok:true, error: null});
+                    return {start:c.start, end:c.end, text:fixed[i], speaker:c.speaker || null}; }), ok:true, error: null});
             }).catch(function(err) {
                 var badModel = err.status === 400 && /model/i.test(err.body || '');
                 if (!isRetry && badModel && m !== TRANSLATE_MODEL_DEF) {
@@ -607,6 +689,9 @@
             var pl = ps[i];
             var w = pl.querySelector('[data-x-feature="cc"]');
             if (!w) continue;
+            // Our overlay replaces X's captions: keep X's track locked while
+            // ours is on, even if its CC button is pressed.
+            if (w.getAttribute('data-on') === '1') hideNativeTracks(pl.querySelector('video'));
             var n = w.querySelector('div[dir="ltr"]');
             if (!n) continue;
             var tid = mediaKey(pl);
@@ -653,25 +738,75 @@
         return videoPlayer();
     }
 
+    // Read X's own cues and translate them. Returns false when there is nothing
+    // usable, so the caller can fall back to transcribing the audio.
+    function useNativeTrack(w, pl, vid, key, track) {
+        busyFor = key; statusMsg('Reading native subtitles...');
+        var _watchdog = setTimeout(function(){ if (busyFor === key) { busyFor = null; ccFail(w, 'Timed out'); } }, 120000);
+        try {
+            hideNativeTracks(vid);
+            var rawCaps = [];
+            for (var ci2 = 0; ci2 < track.cues.length; ci2++) {
+                var cue = track.cues[ci2];
+                rawCaps.push({start: cue.startTime, end: cue.endTime, text: (cue.text||'').replace(/<[^>]*>/g,'').trim()});
+            }
+            rawCaps = rawCaps.filter(function(c){ return c.text; });
+            if (!rawCaps.length) { busyFor = null; clearTimeout(_watchdog); return false; }
+            cacheVideoCaps(key, rawCaps);
+            _activeTweetId = key;
+            // If target lang is 'original' or native track is already in target lang, just show them
+            var nti = nativeTrackInfo(pl);
+            if (s.lang === 'original' || nti.inTargetLang) {
+                busyFor = null; clearTimeout(_watchdog);
+                hideCaps(); showCaps();
+                toggleCC_done(w);
+                return true;
+            }
+            statusMsg('Translating native subtitles...');
+            translateSegments(rawCaps, key, function(finalCaps){
+                clearTimeout(_watchdog);
+                busyFor = null; hideCaps(); showCaps(); toggleCC_done(w);
+            });
+            return true;
+        } catch(e) { busyFor = null; clearTimeout(_watchdog); return false; }
+    }
+
+    function startTranscription(w, key, tweetId) {
+        var url = _videoUrls.get(key);
+        if (!url) {
+            busyFor = key; w.setAttribute('data-busy','1'); statusMsg('Fetching video data...');
+            var _idx = parseInt(key.split('#')[1]) || 0;
+            fetchVideoUrlDirect(tweetId, key, _idx, function(newUrl) {
+                if (newUrl) {
+                    cacheVideoUrl(key, newUrl);
+                    statusMsg('Transcribing...');
+                    transcribe(newUrl, key);
+                } else {
+                    busyFor = null;
+                    w.removeAttribute('data-busy');
+                    statusMsg('No video data yet. Try clicking the video to play it first, then click AI Captions.');
+                }
+            });
+            return;
+        }
+        busyFor = key; w.setAttribute('data-busy','1'); statusMsg('Transcribing...');
+        var _watchdog2 = setTimeout(function(){ if (busyFor === key) { busyFor = null; ccFail(w, 'Timed out'); } }, 120000);
+        transcribe(url, key);
+    }
+
     function toggleCC(w) {
         if (w.getAttribute('data-on') === '1') {
             w.setAttribute('data-on','0');
             w.style.opacity='.55';
             // Restore native track modes
             var _pl = w.closest('[data-testid="videoPlayer"]');
-            var _vid = _pl ? _pl.querySelector('video') : null;
-            if (_vid && _vid.textTracks) {
-                for (var _ri = 0; _ri < _vid.textTracks.length; _ri++) {
-                    if (_vid.textTracks[_ri]._xcsPrevMode) {
-                        _vid.textTracks[_ri].mode = _vid.textTracks[_ri]._xcsPrevMode;
-                        delete _vid.textTracks[_ri]._xcsPrevMode;
-                    }
-                }
-            }
+            restoreNativeTracks(_pl ? _pl.querySelector('video') : null);
             hideCaps(); runCleanup(); return;
         }
         var active = document.querySelectorAll('[data-x-feature="cc"][data-on="1"]');
         for(var i=0;i<active.length;i++) {
+            var _apl = active[i].closest('[data-testid="videoPlayer"]');
+            restoreNativeTracks(_apl ? _apl.querySelector('video') : null);
             active[i].setAttribute('data-on','0');
             active[i].style.opacity='.55';
         }
@@ -698,60 +833,28 @@
                 if (!track) track = vid.textTracks[ti2];
             }
             if (track && track.cues && track.cues.length) {
-                busyFor = key; statusMsg('Reading native subtitles...');
-                var _watchdog = setTimeout(function(){ if (busyFor === key) { busyFor = null; ccFail(w, 'Timed out'); } }, 120000);
-                try {
-                    for (var _ti = 0; _ti < vid.textTracks.length; _ti++) {
-                        vid.textTracks[_ti]._xcsPrevMode = vid.textTracks[_ti].mode;
-                        vid.textTracks[_ti].mode = 'hidden';
-                    }
-                    var rawCaps = [];
-                    for (var ci2 = 0; ci2 < track.cues.length; ci2++) {
-                        var cue = track.cues[ci2];
-                        rawCaps.push({start: cue.startTime, end: cue.endTime, text: (cue.text||'').replace(/<[^>]*>/g,'').trim()});
-                    }
-                    rawCaps = rawCaps.filter(function(c){ return c.text; });
-                    if (!rawCaps.length) { busyFor = null; }
-                    else {
-                        cacheVideoCaps(key, rawCaps);
-                        _activeTweetId = key;
-                        // If target lang is 'original' or native track is already in target lang, just show them
-                        var nti = nativeTrackInfo(pl);
-                        if (s.lang === 'original' || nti.inTargetLang) {
-                            busyFor = null; hideCaps(); showCaps();
-                            toggleCC_done(w);
-                            return;
-                        }
-                        statusMsg('Translating native subtitles...');
-                        translateSegments(rawCaps, key, function(finalCaps){
-                            busyFor = null; hideCaps(); showCaps(); toggleCC_done(w);
-                        });
-                        return;
-                    }
-                } catch(e) { busyFor = null; /* fall through to transcription */ }
+                if (useNativeTrack(w, pl, vid, key, track)) return;
+            } else if (track) {
+                // A disabled track has no cues until it is asked to load. Lock it
+                // hidden (which starts loading) and give it a moment, so a fresh
+                // page load translates X's track instead of paying to re-transcribe.
+                busyFor = key; w.setAttribute('data-busy','1'); statusMsg('Reading native subtitles...');
+                try { hideNativeTracks(vid); } catch(e) {}
+                var _waited = 0;
+                var _poller = setInterval(function() {
+                    _waited += 200;
+                    var ready = track.cues && track.cues.length;
+                    if (!ready && _waited < 2500) return;
+                    clearInterval(_poller);
+                    busyFor = null; w.removeAttribute('data-busy');
+                    if (ready && useNativeTrack(w, pl, vid, key, track)) return;
+                    startTranscription(w, key, tweetId);
+                }, 200);
+                return;
             }
         }
 
-        var url = _videoUrls.get(key);
-        if (!url) {
-            busyFor = key; w.setAttribute('data-busy','1'); statusMsg('Fetching video data...');
-            var _idx = parseInt(key.split('#')[1]) || 0;
-            fetchVideoUrlDirect(tweetId, key, _idx, function(newUrl) {
-                if (newUrl) {
-                    cacheVideoUrl(key, newUrl);
-                    statusMsg('Transcribing...');
-                    transcribe(newUrl, key);
-                } else {
-                    busyFor = null;
-                    w.removeAttribute('data-busy');
-                    statusMsg('No video data yet. Try clicking the video to play it first, then click AI Captions.');
-                }
-            });
-            return;
-        }
-        busyFor = key; w.setAttribute('data-busy','1'); statusMsg('Transcribing...');
-        var _watchdog2 = setTimeout(function(){ if (busyFor === key) { busyFor = null; ccFail(w, 'Timed out'); } }, 120000);
-        transcribe(url, key);
+        startTranscription(w, key, tweetId);
     }
 
     // ── Caption positioning (follows controls bar) ──────
@@ -1061,6 +1164,9 @@
             var cc = pl ? pl.querySelector('[data-x-feature="cc"]') : null;
             var tid = _activeTweetId || (pl ? mediaKey(pl) : null);
             if (tid) { _videoCaps.delete(tid); _videoUrls.delete(tid); _capsInfo.delete(tid); }
+            // The chip still reads "cached" from the old run; reset it so the
+            // user sees progress instead of a finished state while we redo it.
+            if (cc) cc.removeAttribute('data-cc-state');
             // Clear any existing caption overlay
             var ps = document.querySelectorAll('[data-testid="videoPlayer"]');
             for (var _rp = 0; _rp < ps.length; _rp++) {
@@ -1145,19 +1251,31 @@
         if (!pv.transcribe) { busyFor = null; statusMsg('No transcribe URL'); return; }
 
         var bd = '----FB'+Math.random().toString(36).slice(2);
-        var parts = [];
-        parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="model"'); parts.push(''); parts.push(model);
-        parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="file_url"'); parts.push(''); parts.push(url);
-        parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="timestamp_granularities"'); parts.push(''); parts.push('segment');
-        // `language` is the language of the AUDIO, not the output language, and the
-        // API rejects the whole request when it is combined with return_language
-        // (HTTP 422 "Cannot do language prediction if language is already set").
-        // We don't know the audio language up front, so let the API detect it and
-        // translate afterwards when the detected language differs from the target.
-        parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="return_language"'); parts.push(''); parts.push('true');
-        parts.push('--'+bd+'--');
+        function buildBody(withDiarize) {
+            var parts = [];
+            function add(name, value) {
+                parts.push('--'+bd);
+                parts.push('Content-Disposition: form-data; name="'+name+'"');
+                parts.push('');
+                parts.push(value);
+            }
+            add('model', model);
+            add('file_url', url);
+            add('timestamp_granularities', 'segment');
+            // `language` is the language of the AUDIO, not the output language, and the
+            // API rejects the whole request when it is combined with return_language
+            // (HTTP 422 "Cannot do language prediction if language is already set").
+            // We don't know the audio language up front, so let the API detect it and
+            // translate afterwards when the detected language differs from the target.
+            add('return_language', 'true');
+            // Diarization puts a speaker_id on every segment so captions can show
+            // who is talking. Models without support reject it; we retry without.
+            if (withDiarize) add('diarize', 'true');
+            parts.push('--'+bd+'--');
+            return parts.join('\r\n');
+        }
 
-        var r = null, lastErr = null;
+        var r = null, lastErr = null, withDiarize = true;
         for (var attempt = 1; attempt <= 3; attempt++) {
             if (attempt > 1) {
                 statusMsg('Retrying (attempt ' + attempt + ')...');
@@ -1167,10 +1285,15 @@
                 r = await gmFetch({
                     method:'POST', url:pv.transcribe,
                     headers:{'Authorization':'Bearer '+apiKey,'Content-Type':'multipart/form-data; boundary='+bd},
-                    data:parts.join('\r\n')
+                    data:buildBody(withDiarize)
                 });
                 // Retry server hiccups and rate limits; never retry a client error.
                 if (r.status === 429 || r.status >= 500) { lastErr = httpErr('transcribe', r); continue; }
+                // This model/provider may not do diarization — drop the field once.
+                if (withDiarize && (r.status === 400 || r.status === 422) &&
+                    /diariz/i.test(r.responseText || '')) {
+                    withDiarize = false; lastErr = httpErr('transcribe', r); continue;
+                }
                 break;
             } catch(e) { lastErr = e; r = null; }
         }
@@ -1190,7 +1313,11 @@
         try {
             var j = JSON.parse(r.responseText);
             if (j.segments && j.segments.length) {
-                var raw = j.segments.map(function(s){ return {start:s.start, end:s.end, text:(s.text||'').trim()}; });
+                var raw = j.segments.map(function(s){
+                    var spk = s.speaker_id ? String(s.speaker_id).replace(/^speaker_/i, '') : '';
+                    return {start:s.start, end:s.end, text:(s.text||'').trim(), speaker: spk || null};
+                }).filter(function(c){ return c.text; });
+                if (!raw.length) { busyFor = null; statusMsg('No speech detected'); return; }
                 // Blacklist check: if detected source lang is in skipLangs, skip translation
                 var detectedLang = (j.language || '').toLowerCase().slice(0,2);
                 var skipList2 = (s.skipLangs || '').toLowerCase().split(/[,\s]+/).filter(function(x){return x;});
@@ -1246,6 +1373,29 @@
         t.textContent=msg; o.appendChild(t);
         var vc=p.querySelector('[data-testid="videoComponent"]'); if(vc) vc.appendChild(o);
     }
+    var SPEAKER_COLORS = ['#60a5fa', '#f472b6', '#4ade80', '#fbbf24', '#a78bfa', '#fb923c'];
+    function speakerColor(id) {
+        var n = parseInt(id, 10); if (isNaN(n)) n = 1;
+        return SPEAKER_COLORS[(n - 1) % SPEAKER_COLORS.length];
+    }
+    function cueIndexAt(caps, t) {
+        for (var i = 0; i < caps.length; i++) if (t >= caps[i].start && t < caps[i].end) return i;
+        return -1;
+    }
+    // Show "Speaker N:" only when the speaker changes, so a long monologue does
+    // not repeat the label on every line.
+    function paintCue(el, cue, prev) {
+        el.textContent = '';
+        if (cue && cue.speaker && (!prev || prev.speaker !== cue.speaker)) {
+            var sp = document.createElement('span');
+            sp.textContent = 'Speaker ' + cue.speaker + ': ';
+            sp.style.color = speakerColor(cue.speaker);
+            sp.style.fontWeight = '700';
+            el.appendChild(sp);
+        }
+        if (cue && cue.text) el.appendChild(document.createTextNode(cue.text));
+    }
+
     function showCaps() {
         var caps = _videoCaps.get(_activeTweetId); if(!caps) return;
         var p=videoPlayer(); if(!p) return; var v=p.querySelector('video'); if(!v) return;
@@ -1253,14 +1403,16 @@
         o.style.cssText='position:absolute;bottom:'+ctrlBottom()+';left:0;right:0;text-align:center;padding:4px 8px;z-index:9999;pointer-events:none;';
         var t=document.createElement('div'); t.id='ct';
         t.style.cssText='display:inline-block;background:'+bgCSS()+';color:#fff;padding:4px 8px;border-radius:8px;font:'+s.size+'px/1.5 system-ui,-apple-system,sans-serif;max-width:85%;text-align:center;text-shadow:0 0 3px #000,0 0 5px #000;';
-        var c=v.currentTime; for(var i=0;i<caps.length;i++){if(c>=caps[i].start&&c<caps[i].end){t.textContent=caps[i].text;break;}}
+        hideNativeTracks(v);
+        var ci0 = cueIndexAt(caps, v.currentTime);
+        paintCue(t, ci0 >= 0 ? caps[ci0] : null, ci0 > 0 ? caps[ci0 - 1] : null);
         o.appendChild(t); var vc=p.querySelector('[data-testid="videoComponent"]'); if(vc) vc.appendChild(o);
         runCleanup(_activeTweetId);
         var capFn = function() {
             var caps2 = _videoCaps.get(_activeTweetId); if(!caps2||!v) return;
-            var c=v.currentTime,f='';
-            for(var i=0;i<caps2.length;i++){if(c>=caps2[i].start&&c<caps2[i].end){f=caps2[i].text;break;}}
-            t.textContent=f;
+            hideNativeTracks(v);
+            var ci = cueIndexAt(caps2, v.currentTime);
+            paintCue(t, ci >= 0 ? caps2[ci] : null, ci > 0 ? caps2[ci - 1] : null);
         };
         v.addEventListener('timeupdate', capFn);
         _cleanups[_activeTweetId] = function() { v.removeEventListener('timeupdate', capFn); };
