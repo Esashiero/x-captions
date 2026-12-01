@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.8
+// @version      2.9
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -44,6 +44,11 @@
         _videoCaps.set(tweetId, caps);
     }
     var _capsInfo = new Map();
+    // poster URL → media key. The poster is unique per video and present as soon
+    // as the player renders, while the tweet id can resolve differently a moment
+    // later (X adds the quoted tweet's /i/status/ link after the player), which
+    // used to flip the cache key and re-bill a second transcription.
+    var _posterKeys = new Map();
     function setCapsInfo(key, ok) {
         _capsInfo.set(key, {translated: !!ok, failed: !ok, ts: Date.now()});
     }
@@ -374,11 +379,21 @@
 
     function mediaKey(pl) {
         if (!pl) return null;
+        var vid = pl.querySelector('video');
+        var poster = vid && vid.poster;
+        // Stick to the key that already produced data for this exact video.
+        var known = poster ? _posterKeys.get(poster) : null;
+        if (known && (_videoCaps.has(known) || _videoUrls.has(known))) return known;
         var art = pl.closest('article[data-testid="tweet"]') || document.body;
         var players = art.querySelectorAll('[data-testid="videoPlayer"]'), idx = 0;
         for (var i = 0; i < players.length; i++) if (players[i] === pl) { idx = i; break; }
         var tid = getTweetIdForPlayer(pl);
-        return tid ? tid + '#' + idx : null;
+        var key = tid ? tid + '#' + idx : null;
+        if (key && poster) {
+            if (_posterKeys.size >= 200) _posterKeys.delete(_posterKeys.keys().next().value);
+            _posterKeys.set(poster, key);
+        }
+        return key;
     }
 
     // ── CC button ────────────────────────────────────────
