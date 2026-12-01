@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.9
+// @version      2.10
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -25,6 +25,9 @@
     var _videoUrls = new Map();
     var _videoCaps = new Map();
     var _activeTweetId = null, busyFor = null, _cleanups = {};
+    // Set by the Regenerate button: ignore native subtitles and transcribe the
+    // audio even when the player already carries a (possibly bad) native track.
+    var _forceTranscribe = false;
     var SKEY = 'x_captions_settings';
 
     function cacheVideoUrl(tweetId, url) {
@@ -686,9 +689,9 @@
         if(busyFor){ statusMsg('Busy with another video…'); w.setAttribute('data-on','0'); w.style.opacity='.55'; return; }
 
         // Native captions present? Read them, translate to target language,
-        // skip transcription entirely.
+        // skip transcription entirely. Regenerate bypasses this on purpose.
         var vid = pl.querySelector('video');
-        if (vid && vid.textTracks && vid.textTracks.length > 0) {
+        if (!_forceTranscribe && vid && vid.textTracks && vid.textTracks.length > 0) {
             var track = null;
             for (var ti2 = 0; ti2 < vid.textTracks.length; ti2++) {
                 if (vid.textTracks[ti2].cues && vid.textTracks[ti2].cues.length) { track = vid.textTracks[ti2]; break; }
@@ -917,7 +920,7 @@
             '<span id="xcs-size-val" style="font-size:11px;color:#aaa;">'+s.size+'px</span></div></div>'+
 '<div style="margin-top:8px;display:flex;gap:4px;">'+
 '<button id="xcs-reset" style="flex:1;background:#444;color:#fff;border:none;border-radius:4px;padding:6px 8px;cursor:pointer;font-size:12px;">Reset style</button>'+
-'<button id="xcs-regen" style="flex:1;background:#f59e0b;color:#000;border:none;border-radius:4px;padding:6px 8px;cursor:pointer;font-size:12px;">Regenerate</button></div>';
+'<button id="xcs-regen" title="Discard these captions and transcribe the audio from scratch (ignores X\'s existing subtitles)" style="flex:1;background:#f59e0b;color:#000;border:none;border-radius:4px;padding:6px 8px;cursor:pointer;font-size:12px;">Regenerate</button></div>';
 
         document.body.appendChild(pan);
         var rect = p.getBoundingClientRect();
@@ -1054,7 +1057,9 @@
             if (pan.parentNode) pan.remove();
         };
         document.getElementById('xcs-regen').onclick = function() {
-            var tid = _activeTweetId;
+            var pl = videoPlayer();
+            var cc = pl ? pl.querySelector('[data-x-feature="cc"]') : null;
+            var tid = _activeTweetId || (pl ? mediaKey(pl) : null);
             if (tid) { _videoCaps.delete(tid); _videoUrls.delete(tid); _capsInfo.delete(tid); }
             // Clear any existing caption overlay
             var ps = document.querySelectorAll('[data-testid="videoPlayer"]');
@@ -1063,8 +1068,13 @@
                 for (var _re = 0; _re < els.length; _re++) els[_re].remove();
             }
             if (pan.parentNode) pan.remove();
-            var pl = videoPlayer(); if(!pl) return;
-            var cc = pl.querySelector('[data-x-feature="cc"]'); if(cc){ cc.setAttribute('data-on','0'); cc.style.opacity='.55'; toggleCC(cc); }
+            if (!pl || !cc) return;
+            cc.setAttribute('data-on','0');
+            cc.style.opacity='.55';
+            // Regenerate means "redo it from the audio": skip X's native track,
+            // which may be the very thing that produced the bad captions.
+            _forceTranscribe = true;
+            try { toggleCC(cc); } finally { _forceTranscribe = false; }
         };
         document.getElementById('xcs-reset').onclick = function() {
             s.bg = DEF.bg; s.bgOp = DEF.bgOp; s.size = DEF.size;
