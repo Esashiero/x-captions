@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.7
+// @version      2.8
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -407,11 +407,16 @@
         var msg = '';
         try {
             var j = JSON.parse(r.responseText);
-            msg = j.message || (j.error && j.error.message) ||
-                  (typeof j.error === 'string' ? j.error : '') || '';
-        } catch(e) { msg = (r.responseText || '').slice(0, 120); }
-        var e = new Error(tag + ' HTTP ' + r.status + (msg ? ': ' + msg : ''));
-        e.status = r.status; e.body = msg; return e;
+            // Mistral nests validation errors: {message:{detail:[{msg:"..."}]}}
+            var m = j.message !== undefined ? j.message : (j.error !== undefined ? j.error : j.detail);
+            if (m && typeof m === 'object') {
+                m = (m.detail && m.detail[0] && (m.detail[0].msg || m.detail[0].message)) ||
+                    m.message || m.msg || JSON.stringify(m);
+            }
+            msg = m === undefined || m === null ? '' : String(m);
+        } catch(e) { msg = (r.responseText || '').slice(0, 160); }
+        var err = new Error(tag + ' HTTP ' + r.status + (msg ? ': ' + msg : ''));
+        err.status = r.status; err.body = msg; return err;
     }
 
     function translateLinesWithFeedback(pv, lines, target, model, feedback, useJsonMode) {
@@ -654,6 +659,7 @@
         }
         w.setAttribute('data-on','1');
         w.style.opacity='1';
+        clearErr();
 
         var pl = w.closest('[data-testid="videoPlayer"]');
         var key = mediaKey(pl);
@@ -662,7 +668,7 @@
         _activeTweetId = key;
 
         if (_videoCaps.has(key)){ hideCaps(); showCaps(); return; }
-        if(busyFor){statusMsg('Working...'); return;}
+        if(busyFor){ statusMsg('Busy with another video…'); w.setAttribute('data-on','0'); w.style.opacity='.55'; return; }
 
         // Native captions present? Read them, translate to target language,
         // skip transcription entirely.
@@ -782,7 +788,8 @@
         vid.addEventListener('playing', checkCaption);
         // Also check periodically
         var _acInterval = setInterval(function() {
-            if ((pl.querySelector('[data-x-feature="cc"]') || {}).getAttribute('data-on') === '1') {
+            var _cc = pl.querySelector('[data-x-feature="cc"]');
+            if (_cc && _cc.getAttribute('data-on') === '1') {
                 clearInterval(_acInterval);
                 return;
             }
@@ -1117,17 +1124,19 @@
         parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="model"'); parts.push(''); parts.push(model);
         parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="file_url"'); parts.push(''); parts.push(url);
         parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="timestamp_granularities"'); parts.push(''); parts.push('segment');
-        if (s.lang && s.lang !== 'original') {
-            parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="language"'); parts.push(''); parts.push(s.lang);
-        }
+        // `language` is the language of the AUDIO, not the output language, and the
+        // API rejects the whole request when it is combined with return_language
+        // (HTTP 422 "Cannot do language prediction if language is already set").
+        // We don't know the audio language up front, so let the API detect it and
+        // translate afterwards when the detected language differs from the target.
         parts.push('--'+bd); parts.push('Content-Disposition: form-data; name="return_language"'); parts.push(''); parts.push('true');
         parts.push('--'+bd+'--');
 
-        var r;
+        var r = null, lastErr = null;
         for (var attempt = 1; attempt <= 3; attempt++) {
             if (attempt > 1) {
                 statusMsg('Retrying (attempt ' + attempt + ')...');
-                await new Promise(function(r2){ setTimeout(r2, 1500); });
+                await new Promise(function(r2){ setTimeout(r2, 1500 * attempt); });
             }
             try {
                 r = await gmFetch({
@@ -1135,22 +1144,23 @@
                     headers:{'Authorization':'Bearer '+apiKey,'Content-Type':'multipart/form-data; boundary='+bd},
                     data:parts.join('\r\n')
                 });
+                // Retry server hiccups and rate limits; never retry a client error.
+                if (r.status === 429 || r.status >= 500) { lastErr = httpErr('transcribe', r); continue; }
                 break;
-            } catch(e) {
-                if (attempt === 3) {
-                    busyFor = null;
-                    var w3 = document.querySelector('[data-x-feature="cc"][data-busy]');
-                    if (w3) w3.removeAttribute('data-busy');
-                    statusMsg('API failed after 3 attempts');
-                    return;
-                }
-            }
+            } catch(e) { lastErr = e; r = null; }
         }
 
         busyFor = null;
         var w = document.querySelector('[data-x-feature="cc"][data-busy]');
         if (w) w.removeAttribute('data-busy');
         if (!capKey) { statusMsg('No tweet ID'); return; }
+
+        if (!r || r.status < 200 || r.status >= 300) {
+            var why = lastErr ? lastErr.message : (r ? 'HTTP ' + r.status : 'network error');
+            setCapsInfo(capKey, false);
+            statusMsg('Transcription failed — ' + why);
+            return;
+        }
 
         try {
             var j = JSON.parse(r.responseText);
@@ -1160,7 +1170,10 @@
                 var detectedLang = (j.language || '').toLowerCase().slice(0,2);
                 var skipList2 = (s.skipLangs || '').toLowerCase().split(/[,\s]+/).filter(function(x){return x;});
                 var isSkipped2 = detectedLang && skipList2.indexOf(detectedLang) >= 0;
-                if (s.lang === 'original' || isSkipped2) {
+                // Audio already in the target language — translating would burn a
+                // request and risk mangling the text for no gain.
+                var alreadyTarget = detectedLang && detectedLang === s.lang;
+                if (s.lang === 'original' || isSkipped2 || alreadyTarget) {
                     cacheVideoCaps(capKey, raw);
                     setCapsInfo(capKey, true);
                     hideCaps(); _activeTweetId = capKey; showCaps();
@@ -1185,10 +1198,12 @@
             } else if (j.segments && j.segments.length === 0) {
                 statusMsg('No speech detected');
             } else {
-                statusMsg('API error');
+                setCapsInfo(capKey, false);
+                statusMsg('Unexpected API response: ' + (r.responseText || '').slice(0, 140));
             }
         } catch(e) {
-            statusMsg('Parse error');
+            setCapsInfo(capKey, false);
+            statusMsg('Could not read transcription response: ' + (e && e.message || e));
         }
     }
 
@@ -1198,7 +1213,7 @@
     var _lastErr = null;
     function noteErr(msg) { _lastErr = {msg: msg, at: new Date().toISOString()}; if (typeof console !== 'undefined') console.warn('[X-Captions]', msg); }
     function statusMsg(msg) {
-        var p=videoPlayer(); if(!p) return; ripCaps(p);
+        var p=videoPlayer(); if(!p) return; ripCaps(p); clearErr();
         var o=document.createElement('div'); o.setAttribute('data-x-feature','co');
         o.style.cssText='position:absolute;bottom:'+ctrlBottom()+';left:0;right:0;text-align:center;padding:4px 8px;z-index:9999;pointer-events:none;';
         var t=document.createElement('div');
