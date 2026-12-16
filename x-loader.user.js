@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.17
+// @version      2.18
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -515,9 +515,17 @@
         var w = document.createElement('div'); w.className='css-175oi2r'; w.setAttribute('data-x-feature','cc'); w.setAttribute('data-on','0');
         var b = document.createElement('button'); b.setAttribute('aria-label','AI Captions'); b.setAttribute('role','button');
         b.className='css-175oi2r r-sdzlij r-1phboty r-rs99b7 r-lrvibr r-2yi16 r-1qi8awa r-1loqt21 r-o7ynqc r-6416eg r-1ny4l3l';
-        b.style.cssText='background:rgba(0,0,0,.55);border-color:transparent;border-radius:9999px;padding:4px;';
+        b.style.cssText='background:rgba(0,0,0,.55);border:none;border-radius:9999px;padding:4px;display:flex;align-items:center;justify-content:center;width:28px;height:28px;cursor:pointer;';
         var n=document.createElement('div'); n.dir='ltr'; n.className='css-146c3p1 r-qvutc0 r-1qd0xha r-q4m81j r-a023e6 r-rjixqe r-b88u0q r-1awozwy r-6koalj r-18u37iz r-16y2uox r-bcqeeo r-1777fci';
-        n.style.cssText='color:#fff'; n.innerHTML=SVG;
+        n.style.cssText='color:#fff;display:flex;align-items:center;justify-content:center;width:20px;height:20px;line-height:0'; n.innerHTML=SVG;
+        // The 2026 client has no CSS for X's old utility classes, so the glyph
+        // collapsed to 0x0 and the whole chip rendered as an 8px sliver. Size
+        // the icon inline so it does not depend on X's stylesheet.
+        var _svg = n.querySelector('svg');
+        if (_svg) {
+            _svg.setAttribute('width','20'); _svg.setAttribute('height','20');
+            _svg.style.cssText='width:20px;height:20px;display:block;fill:currentColor';
+        }
         b.appendChild(n); b.onclick=function(e){e.stopPropagation();toggleCC(w);}; w.appendChild(b); return w;
     }
 
