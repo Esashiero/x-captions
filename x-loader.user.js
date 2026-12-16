@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.18
+// @version      2.19
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -38,11 +38,14 @@
         _videoUrls.set(tweetId, url);
     }
 
-    // X ships two player DOMs: the classic client marks the media container
+    // X ships several player DOMs: the classic client marks the media container
     // with data-testid="videoPlayer", the 2026 client uses a plain
-    // <div role="group" aria-label="Video">. Accept either, and always return
-    // the OUTERMOST match so a nested container cannot yield a second chip.
-    var PLAYER_SEL = '[data-testid="videoPlayer"],[role="group"][aria-label="Video"]';
+    // <div role="group" aria-label="Video">, and the immersive media viewer
+    // (status/<id>/mediaviewer) has neither: it wraps each video in a plain
+    // <div data-media-fit> inside [data-immersive-viewer]. Accept all of them,
+    // and always return the OUTERMOST match so a nested container cannot yield
+    // a second chip.
+    var PLAYER_SEL = '[data-testid="videoPlayer"],[role="group"][aria-label="Video"],[data-immersive-viewer] [data-media-fit]';
     function playerOf(node) {
         if (!node) return null;
         var el = node.nodeType === 1 ? node : node.parentElement;
