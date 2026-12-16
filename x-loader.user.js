@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         X.com AI Captions
 // @namespace    local.x-features
-// @version      2.16
+// @version      2.17
 // @description  AI captions for X/Twitter videos. Handles quoted tweets + translates existing native subtitles.
 // @author       Hermes
 // @match        https://x.com/*
@@ -36,6 +36,33 @@
             _videoUrls.delete(oldestKey);
         }
         _videoUrls.set(tweetId, url);
+    }
+
+    // X ships two player DOMs: the classic client marks the media container
+    // with data-testid="videoPlayer", the 2026 client uses a plain
+    // <div role="group" aria-label="Video">. Accept either, and always return
+    // the OUTERMOST match so a nested container cannot yield a second chip.
+    var PLAYER_SEL = '[data-testid="videoPlayer"],[role="group"][aria-label="Video"]';
+    function playerOf(node) {
+        if (!node) return null;
+        var el = node.nodeType === 1 ? node : node.parentElement;
+        var found = (el && el.matches && el.matches(PLAYER_SEL)) ? el : null;
+        while (el && el.parentElement) {
+            el = el.parentElement;
+            if (el.matches && el.matches(PLAYER_SEL)) found = el;
+        }
+        return found;
+    }
+    function findPlayers(root) {
+        var base = root || document, out = [];
+        var list = base.querySelectorAll(PLAYER_SEL);
+        for (var i = 0; i < list.length; i++) {
+            var el = list[i];
+            if (playerOf(el) !== el) continue;        // nested duplicate
+            if (!el.hasAttribute('data-testid') && !el.querySelector('video')) continue;
+            out.push(el);
+        }
+        return out;
     }
 
     // Caption timing polish: the API returns one segment per utterance, so a
@@ -354,7 +381,7 @@
     }
 
     function getTweetId(player) {
-        var art = player.closest('article[data-testid="tweet"]');
+        var art = player.closest('article[data-testid="tweet"]') || player.closest('article');
         if (!art) return null;
         var links = art.querySelectorAll('a[href*="/status/"]');
         for (var i = 0; i < links.length; i++) {
@@ -469,8 +496,8 @@
         // Stick to the key that already produced data for this exact video.
         var known = poster ? _posterKeys.get(poster) : null;
         if (known && (_videoCaps.has(known) || _videoUrls.has(known))) return known;
-        var art = pl.closest('article[data-testid="tweet"]') || document.body;
-        var players = art.querySelectorAll('[data-testid="videoPlayer"]'), idx = 0;
+        var art = pl.closest('article[data-testid="tweet"]') || pl.closest('article') || document.body;
+        var players = findPlayers(art), idx = 0;
         for (var i = 0; i < players.length; i++) if (players[i] === pl) { idx = i; break; }
         var tid = getTweetIdForPlayer(pl);
         var key = tid ? tid + '#' + idx : null;
@@ -646,7 +673,7 @@
         var p = videoPlayer(); if (!p) return;
         var o = p.querySelector('[data-x-feature="co-err"]');
         if (!o) { o = document.createElement('div'); o.setAttribute('data-x-feature','co-err');
-                  var vc = p.querySelector('[data-testid="videoComponent"]'); if (vc) vc.appendChild(o); }
+                  var vc = p.querySelector('[data-testid="videoComponent"]') || p; if (vc) vc.appendChild(o); }
         o.style.cssText = 'position:absolute;bottom:'+ctrlBottom()+';left:0;right:0;text-align:center;padding:4px 8px;z-index:9999;pointer-events:none;';
         o.textContent = '';
         var t = document.createElement('div');
@@ -678,13 +705,13 @@
 
     function videoPlayer() {
         var w=document.querySelector('[data-x-feature="cc"][data-on="1"]')||document.querySelector('[data-x-feature="cc"]');
-        if(!w) return document.querySelector('[data-testid="videoPlayer"]');
-        return w.closest('[data-testid="videoPlayer"]');
+        if (w) { var own = playerOf(w); if (own) return own; }
+        return findPlayers(document)[0] || null;
     }
 
     // Refresh CC button colors based on whether captions are cached
     function refreshCCColors() {
-        var ps = document.querySelectorAll('[data-testid="videoPlayer"]');
+        var ps = findPlayers(document);
         for (var i = 0; i < ps.length; i++) {
             var pl = ps[i];
             var w = pl.querySelector('[data-x-feature="cc"]');
@@ -729,11 +756,10 @@
 
     // Identifies the active playing/hovered video player in view
     function getFocusedVideoPlayer() {
-        var vids = document.querySelectorAll('[data-testid="videoPlayer"] video');
-        for (var i = 0; i < vids.length; i++) {
-            if (!vids[i].paused) {
-                return vids[i].closest('[data-testid="videoPlayer"]');
-            }
+        var ps = findPlayers(document);
+        for (var i = 0; i < ps.length; i++) {
+            var v = ps[i].querySelector('video');
+            if (v && !v.paused) return ps[i];
         }
         return videoPlayer();
     }
@@ -799,13 +825,13 @@
             w.setAttribute('data-on','0');
             w.style.opacity='.55';
             // Restore native track modes
-            var _pl = w.closest('[data-testid="videoPlayer"]');
+            var _pl = playerOf(w);
             restoreNativeTracks(_pl ? _pl.querySelector('video') : null);
             hideCaps(); runCleanup(); return;
         }
         var active = document.querySelectorAll('[data-x-feature="cc"][data-on="1"]');
         for(var i=0;i<active.length;i++) {
-            var _apl = active[i].closest('[data-testid="videoPlayer"]');
+            var _apl = playerOf(active[i]);
             restoreNativeTracks(_apl ? _apl.querySelector('video') : null);
             active[i].setAttribute('data-on','0');
             active[i].style.opacity='.55';
@@ -814,7 +840,7 @@
         w.style.opacity='1';
         clearErr();
 
-        var pl = w.closest('[data-testid="videoPlayer"]');
+        var pl = playerOf(w);
         var key = mediaKey(pl);
         if(!key){w.setAttribute('data-on','0');return;}
         var tweetId = key.split('#')[0];
@@ -1168,7 +1194,7 @@
             // user sees progress instead of a finished state while we redo it.
             if (cc) cc.removeAttribute('data-cc-state');
             // Clear any existing caption overlay
-            var ps = document.querySelectorAll('[data-testid="videoPlayer"]');
+            var ps = findPlayers(document);
             for (var _rp = 0; _rp < ps.length; _rp++) {
                 var els = ps[_rp].querySelectorAll('[data-x-feature="co"]');
                 for (var _re = 0; _re < els.length; _re++) els[_re].remove();
@@ -1205,7 +1231,7 @@
                 var tp=document.createElement('div'); tp.id='xcs-preview-cap'; tp.setAttribute('data-x-role','preview');
                 tp.style.cssText='display:inline-block;background:'+bgCSS()+';color:#fff;padding:4px 8px;border-radius:8px;font:'+s.size+'px/1.5 system-ui,-apple-system,sans-serif;max-width:85%;text-align:center;text-shadow:0 0 3px #000,0 0 5px #000;';
                 tp.textContent='Preview captions';
-                ovp.appendChild(tp); var vc=plpv.querySelector('[data-testid="videoComponent"]'); if(vc) vc.appendChild(ovp);
+                ovp.appendChild(tp); var vc=plpv.querySelector('[data-testid="videoComponent"]') || plpv; if(vc) vc.appendChild(ovp);
             }
         }
 
@@ -1371,7 +1397,7 @@
         var t=document.createElement('div');
         t.style.cssText='display:inline-block;background:rgba(0,0,0,.75);color:#fff;padding:4px 8px;border-radius:8px;font:14px/1.4 system-ui,-apple-system,sans-serif;max-width:80%;';
         t.textContent=msg; o.appendChild(t);
-        var vc=p.querySelector('[data-testid="videoComponent"]'); if(vc) vc.appendChild(o);
+        var vc=p.querySelector('[data-testid="videoComponent"]') || p; if(vc) vc.appendChild(o);
     }
     var SPEAKER_COLORS = ['#60a5fa', '#f472b6', '#4ade80', '#fbbf24', '#a78bfa', '#fb923c'];
     function speakerColor(id) {
@@ -1399,14 +1425,14 @@
     function showCaps() {
         var caps = _videoCaps.get(_activeTweetId); if(!caps) return;
         var p=videoPlayer(); if(!p) return; var v=p.querySelector('video'); if(!v) return;
-        var ps=document.querySelectorAll('[data-testid="videoPlayer"]'); for(var _ri=0;_ri<ps.length;_ri++) ripCaps(ps[_ri]); var o=document.createElement('div'); o.setAttribute('data-x-feature','co');
+        var ps=findPlayers(document); for(var _ri=0;_ri<ps.length;_ri++) ripCaps(ps[_ri]); var o=document.createElement('div'); o.setAttribute('data-x-feature','co');
         o.style.cssText='position:absolute;bottom:'+ctrlBottom()+';left:0;right:0;text-align:center;padding:4px 8px;z-index:9999;pointer-events:none;';
         var t=document.createElement('div'); t.id='ct';
         t.style.cssText='display:inline-block;background:'+bgCSS()+';color:#fff;padding:4px 8px;border-radius:8px;font:'+s.size+'px/1.5 system-ui,-apple-system,sans-serif;max-width:85%;text-align:center;text-shadow:0 0 3px #000,0 0 5px #000;';
         hideNativeTracks(v);
         var ci0 = cueIndexAt(caps, v.currentTime);
         paintCue(t, ci0 >= 0 ? caps[ci0] : null, ci0 > 0 ? caps[ci0 - 1] : null);
-        o.appendChild(t); var vc=p.querySelector('[data-testid="videoComponent"]'); if(vc) vc.appendChild(o);
+        o.appendChild(t); var vc=p.querySelector('[data-testid="videoComponent"]') || p; if(vc) vc.appendChild(o);
         runCleanup(_activeTweetId);
         var capFn = function() {
             var caps2 = _videoCaps.get(_activeTweetId); if(!caps2||!v) return;
@@ -1417,7 +1443,7 @@
         v.addEventListener('timeupdate', capFn);
         _cleanups[_activeTweetId] = function() { v.removeEventListener('timeupdate', capFn); };
     }
-    function hideCaps(){var ps=document.querySelectorAll('[data-testid="videoPlayer"]');for(var i=0;i<ps.length;i++) ripCaps(ps[i]);}
+    function hideCaps(){var ps=findPlayers(document);for(var i=0;i<ps.length;i++) ripCaps(ps[i]);}
     function ripCaps(p){var els=p.querySelectorAll('[data-x-feature="co"]');for(var i=0;i<els.length;i++)els[i].remove();}
     function runCleanup(tweetId) {
         if (tweetId && _cleanups[tweetId]) { _cleanups[tweetId](); delete _cleanups[tweetId]; }
@@ -1443,7 +1469,7 @@
     }
 
     var rt=0, pollIntv=null;
-    function tryGo(){var ps=document.querySelectorAll('[data-testid="videoPlayer"]');var ok=false;for(var i=0;i<ps.length;i++){inject(ps[i]);if(ps[i].querySelector('[data-x-feature="cc"]'))ok=true;}if(!ok&&rt<60){rt++;setTimeout(tryGo,500);}}
+    function tryGo(){var ps=findPlayers(document);var ok=false;for(var i=0;i<ps.length;i++){inject(ps[i]);if(ps[i].querySelector('[data-x-feature="cc"]'))ok=true;}if(!ok&&rt<60){rt++;setTimeout(tryGo,500);}}
     function retryInject(pl, tries) {
         if (tries > 15 || pl.querySelector('[data-x-feature="cc"]')) return;
         inject(pl);
@@ -1455,7 +1481,7 @@
     function startPoll() {
         if (pollIntv) return;
         pollIntv = setInterval(function() {
-            var ps = document.querySelectorAll('[data-testid="videoPlayer"]');
+            var ps = findPlayers(document);
             for (var i = 0; i < ps.length; i++) {
                 if (!ps[i].querySelector('[data-x-feature="cc"]'))
                     inject(ps[i]);
@@ -1470,7 +1496,7 @@
         if (injectTimeout) return;
         injectTimeout = setTimeout(function() {
             injectTimeout = null;
-            var ps = document.querySelectorAll('[data-testid="videoPlayer"]');
+            var ps = findPlayers(document);
             for(var i=0; i<ps.length; i++){
                 if(!ps[i].querySelector('[data-x-feature="cc"]')) {
                     retryInject(ps[i], 0);
